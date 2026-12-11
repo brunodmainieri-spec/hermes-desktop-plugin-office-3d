@@ -471,6 +471,63 @@ def _count_live_subagent_sessions() -> int:
     return int(row[0] or 0) if row else 0
 
 
+_SUBAGENT_LIST_MAX = 8
+_SUBAGENT_GOAL_CHARS = 90
+
+
+def _goals_from_task(task_json: Any) -> List[str]:
+    try:
+        data = json.loads(task_json or "{}")
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return [""]
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else [data]
+    goals: List[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        goal = str(task.get("goal") or task.get("task") or "").strip()
+        goal = re.sub(r"^\s*\[[a-z0-9_-]+\]\s*", "", goal, flags=re.IGNORECASE)
+        goal = " ".join(goal.split())
+        if len(goal) > _SUBAGENT_GOAL_CHARS:
+            goal = goal[: _SUBAGENT_GOAL_CHARS - 1].rsplit(" ", 1)[0] + "…"
+        goals.append(goal)
+    return goals or [""]
+
+
+def _read_live_subagents(profile: str) -> List[Dict[str, Any]]:
+    path = _db_path(profile)
+    if not os.path.exists(path):
+        return []
+    marks = ", ".join("?" for _ in _DELEGATION_ACTIVE_STATES)
+    with _db_lock:
+        con = _get_ro_conn_unlocked(path)
+        if con is None:
+            return []
+        try:
+            rows = con.execute(
+                "SELECT delegation_id, dispatched_at, task_json, owner_pid "
+                "FROM async_delegations WHERE completed_at IS NULL AND state IN ("
+                + marks
+                + ") ORDER BY dispatched_at",
+                _DELEGATION_ACTIVE_STATES,
+            ).fetchall()
+        except Exception:
+            return []
+    subagents: List[Dict[str, Any]] = []
+    for delegation_id, dispatched_at, task_json, owner_pid in rows:
+        if owner_pid and not _pid_alive(owner_pid):
+            continue
+        for index, goal in enumerate(_goals_from_task(task_json)):
+            subagents.append({
+                "id": "%s:%d" % (delegation_id, index),
+                "goal": goal,
+                "started_at": float(dispatched_at) if dispatched_at else None,
+            })
+            if len(subagents) >= _SUBAGENT_LIST_MAX:
+                return subagents
+    return subagents
+
+
 def _read_profile(
     profile: str,
     delegation_routes: Optional[Dict[str, int]] = None,
@@ -507,6 +564,12 @@ def _read_profile(
             "last_session_activity": None,
         }
     entry.update(stats)
+    try:
+        entry["subagents"] = _read_live_subagents(profile)
+    except Exception:
+        entry["subagents"] = []
+    if entry["subagents"]:
+        entry["active_sessions"] = max(int(entry.get("active_sessions") or 0), 1)
 
     # Session activity ALONE is enough to be considered online+busy — a worker
     # profile (dev/data/…) running `hermes -p … chat` has active sessions but

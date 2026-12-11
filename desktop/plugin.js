@@ -1009,9 +1009,18 @@ function drawFrame(canvas, c, entries, tSec, selectedIndex, view) {
   // Desks & at-desk avatars — painter's order, back to front.
   const desks = entries.map((entry, i) => ({ entry, i, slot: deskSlot(i, L.cols) }))
   desks.sort((a, b) => (a.slot.x + a.slot.y) - (b.slot.x + b.slot.y))
+  const now = fxNow()
+  trackTransitions(entries, now)
   for (const { entry, i, slot } of desks) {
     drawDeskAndAvatar(c, ox, oy, scale, slot, entry, i, tSec,
       { stroke, textSec, textTer, textQuat, accent, P })
+    if (entry.busy) {
+      const S = deskLayout(slot)
+      drawSteam(c, ox, oy, scale, S.mugX, S.mugY, 0.9, tSec, posePhase(entry.profile), 0.8)
+      drawMonitorGlyphs(c, ox, oy, scale, slot, entry, tSec)
+      drawSubagents(c, ox, oy, scale, slot, entry, tSec, now, { ...P, accent })
+    }
+    drawTaskDone(c, ox, oy, scale, slot, entry, now, P)
   }
 
   // Lounge avatars — only ONLINE-but-idle profiles relax here.
@@ -1025,6 +1034,7 @@ function drawFrame(canvas, c, entries, tSec, selectedIndex, view) {
     drawLoungeAvatar(c, ox, oy, scale, slot, entry, i, tSec, idx,
       { stroke, textSec, textTer, accent, P })
   })
+  drawLoungeChatter(c, ox, oy, scale, lounged, L, tSec, P)
 
   // -------------------------------------------------------------------------
   // (Aggregate stats now render as DOM chips below the canvas — see
@@ -1293,6 +1303,9 @@ function drawLounge(c, ox, oy, scale, stroke, tint, accent, tSec, palette, loung
     // Tableware is stationary; only the separate hand-held cup is animated.
     const [px, py] = iso(cxw, cyw, tableZ + topH, scale)
     c.fillText('🍵', ox + px, oy + py)
+  }
+  for (let i = 0; i < 3; i++) {
+    drawSteam(c, ox, oy, scale, tx + tw * (i + 1) / 4, ty + td * 0.5, tableZ + topH + 0.22, tSec, i * 0.37, 0.7)
   }
   c.textAlign = 'start'
   c.textBaseline = 'alphabetic'
@@ -1741,6 +1754,7 @@ function drawLoungeAvatar(c, ox, oy, scale, slot, entry, index, tSec, idx, palet
     drawIsoDiscSoft(c,ox,oy,cupX,cupY,cupZ+0.082,0.067,scale,'#76543b')
     const hp=project(pose.hand)
     drawPalm(c,hp,armW*.85,P.skin,true)
+    if (pose.lift < 0.3) drawSteam(c,ox,oy,scale,cupX,cupY,cupZ+0.08,tSec,posePhase(entry.profile),1-pose.lift*3)
   }
 
   // Floating name label just above the head disc.
@@ -1781,6 +1795,407 @@ function drawLoungeAvatar(c, ox, oy, scale, slot, entry, index, tSec, idx, palet
   c.textAlign = 'start'
   c.restore()
 
+  c.restore()
+}
+
+// ---------------------------------------------------------------------------
+// Live effects: subagent bots, monitor glyphs, steam, task-done confetti and
+// lounge chatter. Wall-clock seconds keep the transition memory valid across
+// canvas remounts.
+// ---------------------------------------------------------------------------
+const fxMemory = { busy: new Map(), doneAt: new Map(), seen: new Map() }
+const DONE_FX_SEC = 3.6
+const SPAWN_FX_SEC = 0.9
+const BOT_SPOTS = [[2.6, 0.95], [2.75, 0.3], [2.5, 1.6]]
+const BOT_SIZE = 1.35
+const CODE_GLYPHS = ['{ }', '</>', '=>', '( )', ';', '01', '#', '[ ]', 'fn', '∑']
+const CHAT_EMOJI = ['☕', '😄', '💬', '📈', '🎧', '💡', '🍪', '👍']
+const CONFETTI = ['#ff6b6b', '#ffd166', '#06d6a0', '#4cc9f0', '#b388ff', '#ff9f1c']
+
+function fxNow() {
+  return (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000
+}
+
+function liveSubagents(entry) {
+  return Array.isArray(entry && entry.subagents) ? entry.subagents : []
+}
+
+function trackTransitions(entries, now) {
+  for (const entry of entries) {
+    const key = entry.profile
+    const prev = fxMemory.busy.get(key)
+    const busy = !!entry.busy
+    if (prev === true && !busy) fxMemory.doneAt.set(key, now)
+    if (busy) fxMemory.doneAt.delete(key)
+    fxMemory.busy.set(key, busy)
+    for (const sub of liveSubagents(entry)) {
+      const id = key + '|' + sub.id
+      if (!fxMemory.seen.has(id)) fxMemory.seen.set(id, prev === undefined ? -1e9 : now)
+    }
+  }
+}
+
+function hash01(text, salt) {
+  let h = 2166136261 ^ (salt | 0)
+  for (const ch of String(text)) h = Math.imul(h ^ ch.charCodeAt(0), 16777619)
+  return ((h >>> 0) % 10007) / 10007
+}
+
+function easeOutBack(t) {
+  const k = 1.70158
+  const u = t - 1
+  return 1 + (k + 1) * u * u * u + k * u * u
+}
+
+function shortText(text, max) {
+  const s = String(text || '').trim()
+  if (s.length <= max) return s
+  const cut = s.slice(0, max - 1)
+  const space = cut.lastIndexOf(' ')
+  return (space > max * 0.6 ? cut.slice(0, space) : cut) + '…'
+}
+
+function drawMonitorGlyphs(c, ox, oy, scale, slot, entry, tSec) {
+  const S = deskLayout(slot)
+  const baseX = S.monX + S.panW * 0.5
+  const baseY = S.monY
+  const topZ = S.panZ + S.panH
+  const seed = posePhase(entry.profile)
+  const ink = buildGlyphInk(entry)
+  const fontPx = Math.max(7, Math.round(scale * 0.2))
+  c.save()
+  c.font = '600 ' + fontPx + 'px ui-monospace, "Cascadia Code", Menlo, monospace'
+  c.textAlign = 'center'
+  for (let k = 0; k < 4; k++) {
+    const cycle = tSec * 0.42 + k / 4 + seed
+    const life = cycle - Math.floor(cycle)
+    const gen = Math.floor(cycle)
+    const glyph = CODE_GLYPHS[Math.floor(hash01(entry.profile + gen, k) * CODE_GLYPHS.length)]
+    const drift = (hash01(entry.profile, gen * 7 + k) - 0.5) * 0.7
+    const wobble = 0.05 * Math.sin(tSec * 2.3 + k * 1.7)
+    const [gx, gy] = screenPt(ox, oy, baseX + drift * life + wobble, baseY, topZ + 0.1 + life * 0.95, scale)
+    c.globalAlpha = Math.sin(Math.PI * life) * 0.85
+    c.fillStyle = ink
+    c.fillText(glyph, gx, gy)
+  }
+  c.restore()
+}
+
+function buildGlyphInk(entry) {
+  return rgba(profileColor(entry.profile) || '#7cf0a8', 1) || '#7cf0a8'
+}
+
+function drawSteam(c, ox, oy, scale, x, y, z, tSec, seed, strength) {
+  const amp = strength == null ? 1 : strength
+  c.save()
+  c.lineCap = 'round'
+  c.lineWidth = Math.max(1, scale * 0.035)
+  for (let s = 0; s < 2; s++) {
+    const cycle = tSec * 0.55 + s * 0.5 + seed
+    const life = cycle - Math.floor(cycle)
+    c.globalAlpha = 0.42 * Math.sin(Math.PI * life) * amp
+    c.strokeStyle = 'rgba(235, 240, 248, 1)'
+    c.beginPath()
+    for (let i = 0; i <= 8; i++) {
+      const v = i / 8
+      const zz = z + 0.05 + (life * 0.25 + v * 0.35)
+      const sway = 0.045 * Math.sin(tSec * 2.4 + v * 5.5 + s * 2.1)
+      const [px, py] = screenPt(ox, oy, x + sway + (s - 0.5) * 0.05, y, zz, scale)
+      if (i === 0) c.moveTo(px, py)
+      else c.lineTo(px, py)
+    }
+    c.stroke()
+  }
+  c.restore()
+}
+
+function drawBubble(c, text, cx, bottomY, fontPx, P, ink) {
+  c.save()
+  c.font = fontPx + 'px system-ui, -apple-system, "Segoe UI", "Segoe UI Emoji", sans-serif'
+  c.textAlign = 'center'
+  c.textBaseline = 'middle'
+  const padX = 6
+  const h = fontPx + 7
+  const w = c.measureText(text).width + padX * 2
+  const x0 = cx - w / 2
+  const y0 = bottomY - h - 5
+  const r = Math.min(7, h / 2)
+  c.beginPath()
+  c.moveTo(x0 + r, y0)
+  c.lineTo(x0 + w - r, y0)
+  c.arcTo(x0 + w, y0, x0 + w, y0 + r, r)
+  c.lineTo(x0 + w, y0 + h - r)
+  c.arcTo(x0 + w, y0 + h, x0 + w - r, y0 + h, r)
+  c.lineTo(cx + 4, y0 + h)
+  c.lineTo(cx, y0 + h + 5)
+  c.lineTo(cx - 4, y0 + h)
+  c.lineTo(x0 + r, y0 + h)
+  c.arcTo(x0, y0 + h, x0, y0 + h - r, r)
+  c.lineTo(x0, y0 + r)
+  c.arcTo(x0, y0, x0 + r, y0, r)
+  c.closePath()
+  c.fillStyle = P.pillColor || 'rgba(8, 10, 14, 0.92)'
+  c.fill()
+  c.lineWidth = 1
+  c.strokeStyle = P.pillBorder || 'rgba(255,255,255,0.18)'
+  c.stroke()
+  c.fillStyle = ink
+  c.fillText(text, cx, y0 + h / 2 + 0.5)
+  c.restore()
+}
+
+function botSpot(slot, i) {
+  const spot = BOT_SPOTS[i % BOT_SPOTS.length]
+  return { x: slot.x + spot[0], y: slot.y + spot[1] }
+}
+
+function drawDataBeam(c, ox, oy, scale, from, to, tSec, color, seed) {
+  const [ax, ay] = screenPt(ox, oy, ...from, scale)
+  const [bx, by] = screenPt(ox, oy, ...to, scale)
+  const mx = (ax + bx) / 2
+  const my = Math.min(ay, by) - scale * 0.55
+  const at = (t) => {
+    const u = 1 - t
+    return [u * u * ax + 2 * u * t * mx + t * t * bx, u * u * ay + 2 * u * t * my + t * t * by]
+  }
+  c.save()
+  c.setLineDash([3, 4])
+  c.lineDashOffset = -tSec * 18
+  c.lineWidth = 1.2
+  c.strokeStyle = rgba(color, 0.45) || color
+  c.beginPath()
+  c.moveTo(ax, ay)
+  c.quadraticCurveTo(mx, my, bx, by)
+  c.stroke()
+  c.setLineDash([])
+  for (let k = 0; k < 2; k++) {
+    const cycle = tSec * 0.7 + k * 0.5 + seed
+    const t = cycle - Math.floor(cycle)
+    const forward = Math.floor(cycle) % 2 === 0
+    const [px, py] = at(forward ? t : 1 - t)
+    const glow = c.createRadialGradient(px, py, 0, px, py, 6)
+    glow.addColorStop(0, rgba(color, 0.95) || color)
+    glow.addColorStop(1, rgba(color, 0) || 'transparent')
+    c.globalCompositeOperation = 'lighter'
+    c.fillStyle = glow
+    c.beginPath()
+    c.arc(px, py, 6, 0, Math.PI * 2)
+    c.fill()
+    c.globalCompositeOperation = 'source-over'
+    c.fillStyle = '#ffffff'
+    c.beginPath()
+    c.arc(px, py, 1.6, 0, Math.PI * 2)
+    c.fill()
+  }
+  c.restore()
+}
+
+function drawSubagentBot(c, ox, oy, scale, spot, pcolor, tSec, seed, grow, P) {
+  const k = Math.max(0.001, grow) * BOT_SIZE
+  const hover = 0.22 + 0.05 * Math.sin(tSec * 2.1 + seed * 6.28) + 0.02 * Math.sin(tSec * 5.3 + seed * 3)
+  const bx = spot.x
+  const by = spot.y
+  const z0 = hover
+  const bodyR = 0.15 * k
+  const bodyTop = z0 + 0.3 * k
+  const headZ = bodyTop + 0.15 * k
+  const shell = shade(pcolor, 0.35)
+  softShadow(c, ox, oy, bx, by, 0.3 * k * (1.1 - hover), scale, P.shadowInk || '#000000', 0.28)
+  const [tx, ty] = screenPt(ox, oy, bx, by, z0 - 0.02, scale)
+  const thrust = c.createRadialGradient(tx, ty, 0, tx, ty, scale * 0.16 * k)
+  thrust.addColorStop(0, rgba(pcolor, 0.7 + 0.25 * Math.sin(tSec * 17 + seed * 9)) || pcolor)
+  thrust.addColorStop(1, rgba(pcolor, 0) || 'transparent')
+  c.save()
+  c.globalCompositeOperation = 'lighter'
+  fillEllipse(c, tx, ty + scale * 0.03, scale * 0.13 * k, scale * 0.07 * k, thrust)
+  c.restore()
+  drawCylinder(c, ox, oy, bx, by, z0, bodyTop, bodyR, scale, shell)
+  drawIsoDiscSoft(c, ox, oy, bx, by, z0 + 0.16 * k, bodyR * 0.55, scale, pcolor, { top: 0.2 })
+  const type = Math.sin(tSec * 11 + seed * 20)
+  const armW = Math.max(1.2, 0.06 * scale * k)
+  const panelZ = z0 + 0.32 * k
+  for (const side of [-1, 1]) {
+    const shoulder = screenPt(ox, oy, bx + side * bodyR * 0.9, by + 0.02, bodyTop - 0.07 * k, scale)
+    const hand = screenPt(ox, oy, bx + (0.17 + side * 0.08) * k, by + (0.17 - side * 0.08) * k, panelZ + 0.03 + 0.015 * type * side, scale)
+    drawLimb(c, shoulder, hand, armW, shade(shell, -0.15))
+  }
+  const [hx, hy] = screenPt(ox, oy, bx, by, headZ, scale)
+  const hr = 0.17 * scale * k
+  const hg = c.createRadialGradient(hx - hr * 0.35, hy - hr * 0.4, hr * 0.1, hx, hy, hr)
+  hg.addColorStop(0, '#ffffff')
+  hg.addColorStop(0.6, shade(shell, 0.25))
+  hg.addColorStop(1, shade(shell, -0.3))
+  fillEllipse(c, hx, hy, hr, hr * 0.92, hg)
+  const visorW = hr * 1.25
+  const visorH = hr * 0.62
+  c.save()
+  c.fillStyle = 'rgba(14, 20, 30, 0.92)'
+  c.beginPath()
+  c.ellipse(hx + hr * 0.12, hy + hr * 0.08, visorW / 2, visorH / 2, 0, 0, Math.PI * 2)
+  c.fill()
+  const blink = Math.sin(tSec * 1.3 + seed * 11) > 0.96 ? 0.15 : 1
+  c.fillStyle = shade(pcolor, 0.45)
+  c.shadowColor = pcolor
+  c.shadowBlur = 6
+  for (const ex of [-0.22, 0.42]) {
+    c.beginPath()
+    c.ellipse(hx + hr * ex, hy + hr * 0.08, hr * 0.12, hr * 0.17 * blink, 0, 0, Math.PI * 2)
+    c.fill()
+  }
+  c.restore()
+  const [ax, ay] = screenPt(ox, oy, bx, by, headZ + 0.17 * k, scale)
+  const [atx, aty] = screenPt(ox, oy, bx + 0.03 * Math.sin(tSec * 3 + seed), by, headZ + 0.3 * k, scale)
+  c.save()
+  c.strokeStyle = shade(shell, -0.35)
+  c.lineWidth = Math.max(1, scale * 0.02)
+  c.beginPath()
+  c.moveTo(ax, ay)
+  c.lineTo(atx, aty)
+  c.stroke()
+  const pulse = 0.5 + 0.5 * Math.sin(tSec * 6 + seed * 13)
+  c.fillStyle = rgba(pcolor, 0.45 + 0.55 * pulse) || pcolor
+  c.shadowColor = pcolor
+  c.shadowBlur = 4 + 8 * pulse
+  c.beginPath()
+  c.arc(atx, aty, Math.max(1.6, scale * 0.04 * k), 0, Math.PI * 2)
+  c.fill()
+  c.restore()
+  const corners = [[0.08, 0.32, panelZ], [0.32, 0.08, panelZ], [0.32, 0.08, panelZ + 0.24], [0.08, 0.32, panelZ + 0.24]]
+    .map(([dx, dy, z]) => screenPt(ox, oy, bx + dx * k, by + dy * k, z, scale))
+  c.save()
+  c.beginPath()
+  corners.forEach(([px, py], i) => (i ? c.lineTo(px, py) : c.moveTo(px, py)))
+  c.closePath()
+  c.fillStyle = rgba(pcolor, 0.22) || 'rgba(120,200,255,0.2)'
+  c.fill()
+  c.strokeStyle = rgba(pcolor, 0.85) || pcolor
+  c.lineWidth = 1
+  c.stroke()
+  c.clip()
+  c.strokeStyle = 'rgba(255,255,255,0.75)'
+  c.lineWidth = 1
+  for (let r = 0; r < 4; r++) {
+    const v = ((r / 4 + tSec * 0.35 + seed) % 1)
+    const len = 0.35 + 0.5 * hash01(seed, r + Math.floor(tSec * 0.35 + seed))
+    const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    const left = lerp(corners[0], corners[3], v)
+    const right = lerp(corners[1], corners[2], v)
+    const end = lerp(left, right, len * 0.8)
+    const start = lerp(left, right, 0.1)
+    c.beginPath()
+    c.moveTo(start[0], start[1])
+    c.lineTo(end[0], end[1])
+    c.stroke()
+  }
+  c.restore()
+  return { head: [bx, by, headZ], top: screenPt(ox, oy, bx, by, headZ + 0.34 * k, scale) }
+}
+
+function drawSpawnRing(c, ox, oy, scale, spot, age, pcolor) {
+  const t = Math.min(1, age / SPAWN_FX_SEC)
+  const [cx, cy] = screenPt(ox, oy, spot.x, spot.y, 0.02, scale)
+  c.save()
+  c.globalAlpha = 1 - t
+  c.strokeStyle = pcolor
+  c.lineWidth = 2
+  const rx = scale * (0.15 + t * 0.6)
+  c.beginPath()
+  c.ellipse(cx, cy, rx, rx * (ISO_Y / ISO_X), 0, 0, Math.PI * 2)
+  c.stroke()
+  const beam = c.createLinearGradient(cx, cy - scale * 1.6, cx, cy)
+  beam.addColorStop(0, rgba(pcolor, 0) || 'transparent')
+  beam.addColorStop(1, rgba(pcolor, 0.5) || pcolor)
+  c.fillStyle = beam
+  c.fillRect(cx - scale * 0.2 * (1 - t), cy - scale * 1.6, scale * 0.4 * (1 - t), scale * 1.6)
+  c.restore()
+}
+
+function drawSubagents(c, ox, oy, scale, slot, entry, tSec, now, P) {
+  const subs = liveSubagents(entry)
+  if (!subs.length || !entry.busy) return
+  const pcolor = profileColor(entry.profile) || P.accent || '#6ea8fe'
+  const S = deskLayout(slot)
+  const monitorTop = [S.monX + S.panW * 0.5, S.monY + S.panD, S.panZ + S.panH + 0.05]
+  const shown = subs.slice(0, BOT_SPOTS.length)
+  const tops = []
+  const order = shown.map((sub, i) => ({ sub, i, spot: botSpot(slot, i) }))
+  order.sort((p, q) => (p.spot.x + p.spot.y) - (q.spot.x + q.spot.y))
+  order.forEach(({ sub, i, spot }) => {
+    const seed = hash01(sub.id || i, 3)
+    const seenAt = fxMemory.seen.get(entry.profile + '|' + sub.id)
+    const age = seenAt == null ? 99 : now - seenAt
+    const grow = age >= SPAWN_FX_SEC ? 1 : Math.max(0.05, easeOutBack(age / SPAWN_FX_SEC))
+    if (age < SPAWN_FX_SEC) drawSpawnRing(c, ox, oy, scale, spot, age, pcolor)
+    const bot = drawSubagentBot(c, ox, oy, scale, spot, pcolor, tSec, seed, grow, P)
+    if (grow > 0.6) drawDataBeam(c, ox, oy, scale, monitorTop, bot.head, tSec, pcolor, seed)
+    tops[i] = { sub, top: bot.top }
+  })
+  if (subs.length > shown.length) {
+    const last = tops[tops.length - 1].top
+    drawBubble(c, '+' + (subs.length - shown.length), last[0] + scale * 0.45, last[1] + 12, 9, P, nameInk(pcolor, P))
+  }
+  const speaker = tops[Math.floor(tSec / 4.5 + hash01(entry.profile, 9) * 7) % tops.length]
+  const goal = shortText(speaker.sub.goal || 'subagente trabalhando', 30)
+  const phase = (tSec / 4.5) % 1
+  c.save()
+  c.globalAlpha = Math.min(1, phase * 8, (1 - phase) * 8)
+  drawBubble(c, '🤖 ' + goal, speaker.top[0], speaker.top[1], 9, P, nameInk(pcolor, P))
+  c.restore()
+}
+
+function drawTaskDone(c, ox, oy, scale, slot, entry, now, P) {
+  const doneAt = fxMemory.doneAt.get(entry.profile)
+  if (doneAt == null) return
+  const age = now - doneAt
+  if (age < 0 || age > DONE_FX_SEC) {
+    if (age > DONE_FX_SEC) fxMemory.doneAt.delete(entry.profile)
+    return
+  }
+  const t = age / DONE_FX_SEC
+  const S = deskLayout(slot)
+  const cx = S.monX + S.panW * 0.5
+  const cy = S.monY + 0.5
+  c.save()
+  for (let i = 0; i < 26; i++) {
+    const a = hash01(entry.profile, i) * Math.PI * 2
+    const speed = 0.6 + hash01(entry.profile, i + 40) * 0.9
+    const up = 2.2 + hash01(entry.profile, i + 80) * 1.6
+    const x = cx + Math.cos(a) * speed * age * 0.55
+    const y = cy + Math.sin(a) * speed * age * 0.55
+    const z = Math.max(0.76, 1.6 + up * age - 2.6 * age * age)
+    const [px, py] = screenPt(ox, oy, x, y, z, scale)
+    c.globalAlpha = Math.min(1, (1 - t) * 1.6)
+    c.fillStyle = CONFETTI[i % CONFETTI.length]
+    c.save()
+    c.translate(px, py)
+    c.rotate(age * (4 + i % 5) + i)
+    const w = Math.max(2, scale * 0.07)
+    c.fillRect(-w / 2, -w * 0.3, w, w * 0.6)
+    c.restore()
+  }
+  const pop = Math.min(1, easeOutBack(Math.min(1, age / 0.5)))
+  const [bx, by] = screenPt(ox, oy, cx, S.monY + S.panD, S.panZ + S.panH + 0.75 + t * 0.4, scale)
+  c.globalAlpha = Math.min(1, (1 - t) * 2.2)
+  c.translate(bx, by)
+  c.scale(pop, pop)
+  drawBubble(c, '✅ tarefa concluída', 0, 0, 10, P, '#7ee2a8')
+  c.restore()
+}
+
+function drawLoungeChatter(c, ox, oy, scale, lounged, L, tSec, P) {
+  if (!lounged.length) return
+  const beat = Math.floor(tSec / 3.2)
+  const phase = (tSec / 3.2) % 1
+  const who = lounged.length === 1 ? 0 : beat % lounged.length
+  if (lounged.length === 1 && beat % 3 !== 0) return
+  const slot = loungeSlot(who, lounged.length, L.lounge)
+  const pose = loungePose(slot, lounged[who].entry.profile, tSec)
+  const [hx, hy] = screenPt(ox, oy, slot.x, slot.y, pose.head[2] + pose.headR, scale)
+  const emoji = lounged.length === 1 ? '💭' : CHAT_EMOJI[Math.floor(hash01(lounged[who].entry.profile, beat) * CHAT_EMOJI.length)]
+  c.save()
+  c.globalAlpha = Math.min(1, phase * 6, (1 - phase) * 6)
+  const [, headMidY] = screenPt(ox, oy, slot.x, slot.y, pose.head[2], scale)
+  drawBubble(c, emoji, hx + scale * 0.55 + 14, headMidY + Math.sin(tSec * 3) * 1.5, 12, P, '#ffffff')
   c.restore()
 }
 
@@ -2417,6 +2832,28 @@ function OfficeDetailPanel({ entry, onClose }) {
           }),
         ],
       }),
+      liveSubagents(entry).length
+        ? jsxs('div', {
+            className: 'flex flex-col gap-1 rounded-md border border-[var(--ui-stroke-secondary)] p-2',
+            children: [
+              jsx('span', {
+                className: 'text-xs font-semibold text-[var(--ui-text-secondary)]',
+                children: '🤖 Subagentes trabalhando: ' + liveSubagents(entry).length,
+              }),
+              ...liveSubagents(entry).map((sub) =>
+                jsx('span', {
+                  key: sub.id,
+                  title: sub.goal || '',
+                  className: 'text-[11px] leading-snug text-[var(--ui-text-tertiary)] truncate',
+                  children: '• ' + (sub.goal || 'sem descrição') +
+                    (typeof sub.started_at === 'number'
+                      ? ' · há ' + formatIdle(Date.now() - sub.started_at * 1000).replace('idle ', '')
+                      : ''),
+                }),
+              ),
+            ],
+          })
+        : null,
       jsx(OfficeMetric, { label: 'Sessions active in last 90s', value: String(entry.active_sessions | 0) }),
       jsx(OfficeMetric, { label: 'Unended recorded sessions', value: String(entry.open_sessions | 0) }),
       jsx(OfficeMetric, { label: 'Gateway-reported agents', value: String(entry.active_agents | 0) }),

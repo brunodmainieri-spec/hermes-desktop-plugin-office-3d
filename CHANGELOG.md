@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-11
+
+### Added
+- **Live subagents.** The dashboard half lists each profile's in-flight `delegate_task`
+  children (`async_delegations` with a live owner process) as `subagents: [{id, goal,
+  started_at}]`, and a profile with live subagents counts as working.
+- **Subagent bots.** Each live subagent appears as a hovering robot beside its parent's desk,
+  typing on a holo panel, linked to the parent's monitor by an animated data beam. New bots
+  teleport in; a rotating bubble shows one goal at a time; extras collapse into `+N`. The
+  profile detail panel lists every subagent goal and its age.
+- **Scene animations.** Code glyphs float from busy monitors, steam rises from desk mugs and
+  teacups, a finished task bursts into confetti with a "tarefa concluída" bubble, and idle
+  lounge profiles trade emoji chat bubbles.
+
 ## [1.4.4] - 2026-11-10
 
 ### Fixed
